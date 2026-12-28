@@ -6,6 +6,8 @@ Subcommands:
   nmap-parse <xml_file> [--json]
   snmp-info <host> [--community public | --v3-user U --auth-proto SHA --auth-pass P ...]
   snmp-walk <host> <oid> [--community public | --v3-user U ...]
+  dns-lookup <name> [--type A] [--server 1.1.1.1] [--json]
+  dns-reverse <ip> [--server 1.1.1.1] [--json]
 """
 import argparse
 import json
@@ -212,6 +214,68 @@ def cmd_snmp_walk(a):
     return _run_snmp("snmpwalk", a, a.oid)
 
 
+def cmd_dns_lookup(a):
+    try:
+        import dns.resolver
+        res = dns.resolver.Resolver()
+        if a.server:
+            res.nameservers = [a.server]
+        ans = res.resolve(a.name, a.type.upper(), lifetime=4.0)
+        records = [r.to_text() for r in ans]
+        ttl = ans.rrset.ttl if ans.rrset else None
+        if a.json:
+            print(json.dumps({"name": a.name, "type": a.type.upper(), "ttl": ttl, "records": records}, indent=2))
+        else:
+            for r in records:
+                print(f"{a.name} ({a.type.upper()}, TTL={ttl}) -> {r}")
+        return 0
+    except ImportError:
+        import socket
+        if a.type.upper() not in ("A", "AAAA"):
+            print("dnspython not installed; stdlib fallback only supports A/AAAA.", file=sys.stderr)
+            return 2
+        fam = socket.AF_INET6 if a.type.upper() == "AAAA" else socket.AF_INET
+        infos = socket.getaddrinfo(a.name, None, fam)
+        records = sorted({i[4][0] for i in infos})
+        if a.json:
+            print(json.dumps({"name": a.name, "type": a.type.upper(), "records": records}, indent=2))
+        else:
+            for r in records:
+                print(f"{a.name} ({a.type.upper()}) -> {r}")
+        return 0
+    except Exception as e:
+        print(f"DNS lookup failed: {e}", file=sys.stderr)
+        return 1
+
+
+def cmd_dns_reverse(a):
+    try:
+        import dns.resolver, dns.reversename
+        res = dns.resolver.Resolver()
+        if a.server:
+            res.nameservers = [a.server]
+        rev = dns.reversename.from_address(a.ip)
+        ans = res.resolve(rev, "PTR", lifetime=4.0)
+        records = [r.to_text() for r in ans]
+        if a.json:
+            print(json.dumps({"ip": a.ip, "ptr": records}, indent=2))
+        else:
+            for r in records:
+                print(f"{a.ip} -> {r}")
+        return 0
+    except ImportError:
+        import socket
+        host, _, _ = socket.gethostbyaddr(a.ip)
+        if a.json:
+            print(json.dumps({"ip": a.ip, "ptr": [host]}, indent=2))
+        else:
+            print(f"{a.ip} -> {host}")
+        return 0
+    except Exception as e:
+        print(f"Reverse DNS failed: {e}", file=sys.stderr)
+        return 1
+
+
 def _add_snmp_flags(sp):
     sp.add_argument("host")
     sp.add_argument("--community", default="public")
@@ -247,6 +311,19 @@ def main():
     _add_snmp_flags(sw)
     sw.add_argument("oid")
     sw.set_defaults(f=cmd_snmp_walk)
+
+    dl = sp.add_parser("dns-lookup")
+    dl.add_argument("name")
+    dl.add_argument("--type", default="A")
+    dl.add_argument("--server")
+    dl.add_argument("--json", action="store_true")
+    dl.set_defaults(f=cmd_dns_lookup)
+
+    dr = sp.add_parser("dns-reverse")
+    dr.add_argument("ip")
+    dr.add_argument("--server")
+    dr.add_argument("--json", action="store_true")
+    dr.set_defaults(f=cmd_dns_reverse)
 
     a = p.parse_args()
     sys.exit(a.f(a))
