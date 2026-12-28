@@ -124,11 +124,69 @@ def _snmp_auth_args(a):
     return ["-v2c", "-c", a.community]
 
 
+def _run_pysnmp(tool, a, oid):
+    try:
+        import asyncio
+        from pysnmp.hlapi.v3arch.asyncio import (
+            CommunityData, ContextData, ObjectIdentity, ObjectType,
+            SnmpEngine, UdpTransportTarget, UsmUserData,
+            get_cmd, walk_cmd,
+            usmHMACMD5AuthProtocol, usmHMACSHAAuthProtocol,
+            usmDESPrivProtocol, usmAesCfb128Protocol,
+        )
+    except ImportError:
+        print(f"{tool} (Net-SNMP) not found and pysnmp is not installed.", file=sys.stderr)
+        return 2
+
+    if a.v3_user:
+        auth_map = {"MD5": usmHMACMD5AuthProtocol, "SHA": usmHMACSHAAuthProtocol}
+        priv_map = {"DES": usmDESPrivProtocol, "AES": usmAesCfb128Protocol}
+        auth = UsmUserData(
+            a.v3_user,
+            authKey=a.auth_pass,
+            privKey=a.priv_pass,
+            authProtocol=auth_map.get(a.auth_proto.upper(), usmHMACSHAAuthProtocol) if a.auth_pass else None,
+            privProtocol=priv_map.get(a.priv_proto.upper(), usmAesCfb128Protocol) if a.priv_pass else None,
+        )
+    else:
+        auth = CommunityData(a.community, mpModel=1)
+
+    async def _query():
+        engine = SnmpEngine()
+        target = await UdpTransportTarget.create((a.host, 161), timeout=2, retries=1)
+        obj = ObjectType(ObjectIdentity(oid))
+        if tool == "snmpget":
+            err_ind, err_stat, err_idx, var_binds = await get_cmd(engine, auth, target, ContextData(), obj)
+            if err_ind:
+                print(err_ind, file=sys.stderr)
+                return 1
+            if err_stat:
+                print(f"{err_stat.prettyPrint()} at {err_idx}", file=sys.stderr)
+                return 1
+            for vb in var_binds:
+                print(vb.prettyPrint())
+            return 0
+        else:
+            async for err_ind, err_stat, err_idx, var_binds in walk_cmd(
+                engine, auth, target, ContextData(), obj, lexicographicMode=False
+            ):
+                if err_ind:
+                    print(err_ind, file=sys.stderr)
+                    return 1
+                if err_stat:
+                    print(f"{err_stat.prettyPrint()} at {err_idx}", file=sys.stderr)
+                    return 1
+                for vb in var_binds:
+                    print(vb.prettyPrint())
+            return 0
+
+    return asyncio.run(_query())
+
+
 def _run_snmp(tool, a, oid):
     exe = find_bin(tool, [rf"C:\usr\bin\{tool}.exe"])
     if not exe:
-        print(f"{tool} (Net-SNMP) not found on PATH or C:\\usr\\bin\\.", file=sys.stderr)
-        return 2
+        return _run_pysnmp(tool, a, oid)
     cmd = [exe] + _snmp_auth_args(a) + [a.host, oid]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.stdout:
